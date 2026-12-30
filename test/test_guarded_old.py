@@ -84,3 +84,56 @@ class GuardedOldTest(unittest.TestCase):
         assert either(false, true, new int[]{2}) == 2;
         assert post(new int[]{3}) == 3;
 """)
+
+    def test_member_names_are_not_snapshot_references(self):
+        self.run_java(r"""
+    int __old_a_length = 2;
+    int __old_a_length() { return 2; }
+    //@ ensures \old(a) == null || \old(a.length) == this.__old_a_length;
+    //@ ensures \old(a) == null || \old(a.length) == __old_a_length();
+    public void check(int[] a) {}
+""", """
+        new Probe().check(new int[2]);
+        new Probe().check(null);
+""")
+
+    def test_nullable_boolean_must_not_be_unboxed_before_call(self):
+        self.run_java(r"""
+    //@ ensures \old(b) ==> \result == \old(a.length);
+    public static int check(/*@ nullable */ Boolean b, int[] a) {
+        if (b == null) throw new IllegalArgumentException();
+        return a.length;
+    }
+""", """
+        try {
+            check(null, new int[2]);
+            throw new IllegalStateException("expected original exception");
+        } catch (IllegalArgumentException expected) {}
+""")
+
+    def test_chained_array_guards(self):
+        self.run_java(r"""
+    //@ ensures \old(a) == null || \old(a.length) == 0 || \result == \old(a[0]);
+    public static int check(int[] a) {
+        return a == null || a.length == 0 ? -1 : a[0]++;
+    }
+""", """
+        assert check(null) == -1;
+        assert check(new int[0]) == -1;
+        assert check(new int[]{42}) == 42;
+""")
+
+    def test_length_field_is_not_array_length(self):
+        self.run_java(r"""
+    Integer length;
+    //@ ensures \old(p.length) == 0 || \result == \old(a[0]);
+    public static int read(Probe p, int[] a) {
+        if (p.length == null) throw new IllegalArgumentException();
+        return a[0];
+    }
+""", """
+        try {
+            read(new Probe(), new int[]{1});
+            throw new IllegalStateException("expected original exception");
+        } catch (IllegalArgumentException expected) {}
+""")
