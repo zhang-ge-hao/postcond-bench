@@ -616,15 +616,133 @@ def infer_indentation(src: str, method: MethodInfo) -> Tuple[str, str]:
     return method_indent, inner_indent
 
 
+def _guard_snapshots(conditions: List[str], snapshots: Dict[str, str],
+                     param_names: List[str], param_types: Dict[str, str]):
+    """Find when each snapshot is needed, before the wrapped call.
+
+    The translated assertions already express implication as short-circuit OR.
+    Only move tests on earlier snapshots to method entry. In particular, a
+    return value or a field read in the post-state cannot decide an entry guard.
+    """
+    # A later clause may guard a shared snapshot with another parameter.
+    # Reading a parameter directly is safe even on a skipped path.
+    ordered = sorted(snapshots, key=lambda name: snapshots[name] not in param_names)
+    order = {name: i for i, name in enumerate(ordered)}
+    paths = {name: [] for name in snapshots}
+    occurrences = [[] for _ in conditions]
+
+    def earlier(node, limit):
+        return (node.type == "identifier"
+                and order.get(_bytes_to_str(node.text), limit) < limit)
+
+    def entry_test(node, limit):
+        # Do not unbox a nullable Boolean before the method gets to run.
+        if earlier(node, limit):
+            return param_types.get(snapshots[_bytes_to_str(node.text)]) == "boolean_type"
+        if node.type in ("true", "false"):
+            return True
+        if node.type == "parenthesized_expression":
+            return entry_test(node.named_children[0], limit)
+        if node.type == "unary_expression" and node.text.startswith(b"!"):
+            return entry_test(node.child_by_field_name("operand"), limit)
+        if node.type == "binary_expression":
+            op = node.child_by_field_name("operator").text
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if op in (b"&&", b"||"):
+                return entry_test(left, limit) and entry_test(right, limit)
+            for ref, literal in ((left, right), (right, left)):
+                if not earlier(ref, limit):
+                    continue
+                if op in (b"==", b"!=") and literal.type == "null_literal":
+                    return True
+                # An array length is primitive. A similarly named field on
+                # an arbitrary object might be a nullable Integer.
+                expr = snapshots[_bytes_to_str(ref.text)]
+                if (op in (b"==", b"!=", b"<", b">", b"<=", b">=")
+                        and literal.type == "decimal_integer_literal"
+                        and expr.endswith(".length")
+                        and param_types.get(expr[:-7]) == "array_type"):
+                    return True
+        return False
+
+    def visit(node, guards, refs):
+        if node.type == "identifier":
+            # Only references to local variables denote snapshots.
+            parent = node.parent
+            if (parent.child_by_field_name("field") == node
+                    or parent.child_by_field_name("name") == node
+                    or (parent.type == "method_reference" and node == parent.named_children[-1])):
+                return
+            name = _bytes_to_str(node.text)
+            if name in snapshots:
+                terms = []
+                for test, positive in guards:
+                    # Keep a safe prefix only. A later test may depend on it.
+                    if not entry_test(test, order[name]):
+                        break
+                    terms.append(("" if positive else "!") + f"({_bytes_to_str(test.text)})")
+                paths[name].append(" && ".join(terms))
+                refs.append((node.start_byte, node.end_byte, name))
+            return
+        if node.type == "binary_expression":
+            op = node.child_by_field_name("operator").text
+            if op in (b"&&", b"||"):
+                left = node.child_by_field_name("left")
+                visit(left, guards, refs)
+                visit(node.child_by_field_name("right"), guards + [(left, op == b"&&")], refs)
+                return
+        if node.type == "ternary_expression":
+            test = node.child_by_field_name("condition")
+            visit(test, guards, refs)
+            visit(node.child_by_field_name("consequence"), guards + [(test, True)], refs)
+            visit(node.child_by_field_name("alternative"), guards + [(test, False)], refs)
+            return
+        for child in node.named_children:
+            visit(child, guards, refs)
+
+    prefix = "class C { void f() { assert "
+    for cond, refs in zip(conditions, occurrences):
+        tree = parse_java(prefix + cond + "; } }")
+        if tree.root_node.has_error:
+            return snapshots, conditions
+        visit(tree.root_node, [], refs)
+
+    initializers = snapshots.copy()
+    for name, uses in paths.items():
+        # Any unconditional use forces eager evaluation across all clauses.
+        if snapshots[name] not in param_names and uses and all(uses):
+            guard = " || ".join(f"({path})" for path in dict.fromkeys(uses))
+            initializers[name] = f"({guard}) ? ({snapshots[name]}) : null"
+
+    if initializers == snapshots:
+        return snapshots, conditions
+
+    # A null fallback boxes primitives. A constant conditional restores the
+    # original type (notably for ==) without ever evaluating the old expression
+    # again. Replace only parsed identifiers, never text inside a literal.
+    assertions = []
+    for cond, refs in zip(conditions, occurrences):
+        raw = cond.encode("utf-8")
+        for start, end, name in reversed(refs):
+            if initializers[name] != snapshots[name]:
+                value = f"(true ? {name} : ({snapshots[name]}))".encode("utf-8")
+                raw = raw[:start - len(prefix)] + value + raw[end - len(prefix):]
+        assertions.append(_bytes_to_str(raw))
+    return {name: initializers[name] for name in ordered}, assertions
+
+
 def build_wrapper_body(inner_indent: str, param_names: List[str],
                        translated_ensures: List[str],
                        old_map: Dict[str, str], call_name: str,
-                       is_void: bool) -> str:
+                       is_void: bool, param_types: Optional[Dict[str, str]] = None) -> str:
     lines: List[str] = []
-    # 为 \old(...) 生成旧值快照 —— 这里也要把 ==> / <==> / <=!=> 翻译掉
-    for old_expr, varname in old_map.items():
-        old_transformed = transform_inference_ops(old_expr)  # 关键修复
-        lines.append(f"{inner_indent}var {varname} = {old_transformed};")
+    snapshots = {name: transform_inference_ops(expr) for expr, name in old_map.items()}
+    if snapshots:
+        snapshots, translated_ensures = _guard_snapshots(
+            translated_ensures, snapshots, param_names, param_types or {})
+    for name, value in snapshots.items():
+        lines.append(f"{inner_indent}var {name} = {value};")
 
     args = ", ".join(param_names)
     if not is_void:
@@ -676,9 +794,15 @@ def rewrite_java_source(src: str) -> str:
         translated, old_map = translate_ensures_list(ensures)
         _, inner_indent = infer_indentation(src, m)
         call_name = m.name + "_toBeValidated"
+        param_types = {}
+        for param in m.node.child_by_field_name("parameters").named_children:
+            name = param.child_by_field_name("name")
+            kind = param.child_by_field_name("type")
+            if name and kind and param.type == "formal_parameter":
+                param_types[_bytes_to_str(name.text)] = kind.type
         wrapper_body = build_wrapper_body(inner_indent, m.param_names,
                                           translated, old_map,
-                                          call_name, m.is_void)
+                                          call_name, m.is_void, param_types)
 
         header_text = _bytes_to_str(src_b[m.header_start:m.body_start])
         orig_body_text = _bytes_to_str(src_b[m.body_start:m.body_end])
